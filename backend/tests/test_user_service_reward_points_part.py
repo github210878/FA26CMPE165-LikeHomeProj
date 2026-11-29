@@ -316,6 +316,8 @@ def test_get_reward_points_history(
 ):
     payment = SimpleNamespace(
         payment_id=1,
+        reservation_id=1,
+        payment_type="booking",
         amount=Decimal("100.00"),
         payment_status="paid",
         created_at=2,
@@ -323,6 +325,7 @@ def test_get_reward_points_history(
 
     redeem = SimpleNamespace(
         redeem_id=1,
+        redemption_type="wallet",
         reward_points_redeemed=200,
         created_at=1,
     )
