@@ -25,7 +25,7 @@ const conflictMessages: Record<string, string> = {
   booking_context_missing: "The original booking details are missing. This reservation cannot be changed online.",
   payment_unsupported: "Online date changes are available only for bookings with an unpaid, unadjusted payment.",
   reservation_not_confirmed: "This reservation is no longer eligible for a date change.",
-  reservation_changed: "The reservation changed while we checked availability. Reload MyBookings and try again.",
+  reservation_changed: "The reservation changed. Reload MyBookings and try again.",
 };
 
 function initialDate(value: string): string {
@@ -40,10 +40,10 @@ function saveError(error: unknown): string {
     if (error.status === 404) return "This reservation is unavailable or you do not have access to it.";
     if (error.status === 409) {
       return (error.code && Object.hasOwn(conflictMessages, error.code) && conflictMessages[error.code])
-        || "The hotel could not confirm availability for these dates. Choose different dates.";
+        || "This reservation cannot be changed right now. Reload MyBookings and try again.";
     }
     if (error.status === 422) return "Enter valid check-in and check-out dates with check-out after check-in.";
-    if ([502, 504].includes(error.status)) return "The hotel provider is unavailable. Please try again.";
+    if ([502, 504].includes(error.status)) return "The reservation service is unavailable. Please try again.";
   }
   if (error instanceof Error && error.message === "Invalid reservation change review") {
     return "Enter valid check-in and check-out dates with check-out after check-in.";
@@ -115,7 +115,7 @@ function DateChangeForm({ reservationId, checkInDate, checkOutDate, onDatesSaved
       className="mt-3 min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:p-4">
       <h4 className="font-semibold text-slate-950">Change reservation dates</h4>
       <p id={helpId} className="mt-2 break-words text-sm text-slate-700">
-        Choose new stay dates. We’ll check hotel availability and update your unpaid booking to the new total, which may be higher or lower.
+        Choose new stay dates. We’ll keep your booked nightly rate and update your unpaid total for the number of nights.
       </p>
       <form noValidate aria-label="Reservation date change" aria-busy={loading}
         aria-describedby={`${helpId}${state.kind === "error" ? ` ${errorId}` : ""}`}
@@ -131,7 +131,7 @@ function DateChangeForm({ reservationId, checkInDate, checkOutDate, onDatesSaved
               onChange={(event) => edit("check_out_date", event.target.value)} className={inputClass} />
           </label>
         </fieldset>
-        {state.kind === "loading" && <p role="status" className="mt-3 text-sm text-slate-700">Checking availability…</p>}
+        {state.kind === "loading" && <p role="status" className="mt-3 text-sm text-slate-700">Saving reservation dates…</p>}
         {state.kind === "error" && <p id={errorId} role="alert" className="mt-3 break-words text-sm text-red-800">{state.message}</p>}
         <button type="submit" disabled={loading}
           className="mt-4 min-h-11 max-w-full rounded-md bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800 disabled:cursor-wait disabled:opacity-60">

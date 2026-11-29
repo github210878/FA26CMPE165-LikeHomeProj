@@ -306,6 +306,8 @@ test("prefills exactly two labeled date inputs and retains the responsive form l
   assert.match(view.html, /sm:grid-cols-2/);
   assert.match(view.buttons("Save reservation changes")[0].props.className, /min-h-11/);
   assert.doesNotMatch(view.html, /Request a quote|Adults|Children|Destination/);
+  assert.match(view.html, /keep your booked nightly rate/);
+  assert.doesNotMatch(view.html, /check hotel availability/);
   assert.equal(saveCalls(h).length, 0);
 });
 
@@ -316,6 +318,8 @@ test("one explicit save uses only dates and renders committed dates and amounts"
   h.edit("check_out_date", newDates.check_out_date);
   const view = h.submit();
   assert.equal(view.form.props["aria-busy"], true);
+  assert.match(view.html, /Saving reservation dates/);
+  assert.doesNotMatch(view.html, /Checking availability/);
   h.submit();
   assert.deepEqual(saveCalls(h), [{ operation: "save", id: 42, request: newDates }]);
   assert.doesNotMatch(view.html, /Reservation dates saved/);

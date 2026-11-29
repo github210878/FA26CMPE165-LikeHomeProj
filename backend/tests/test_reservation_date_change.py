@@ -1,4 +1,4 @@
-"""Date changes against a disposable DB and the actual mocked-provider pricing path."""
+"""Date changes use stored pricing in a disposable DB, without provider calls."""
 
 from datetime import date
 
@@ -14,6 +14,7 @@ from app.models.payment import Payment
 from app.models.reservation import Reservation
 from app.models.room_type import RoomType
 from app.models.user import User
+from app.repositories import booking_dao
 from app.services import hotel_service
 from app.utilities import auth
 
@@ -31,11 +32,8 @@ def scenario(tmp_path, monkeypatch):
         db.add_all([User(user_id=i, email=f"guest{i}@example.com", password_hash="fixture") for i in (1, 2)])
         db.commit()
 
-    sessions = []
-
     def local_session():
         with Session(engine, autoflush=False) as db:
-            sessions.append(db)
             yield db
 
     def headers(uid):
@@ -48,8 +46,6 @@ def scenario(tmp_path, monkeypatch):
         calls.append(params)
         nights = (date.fromisoformat(params["check_out_date"]) - date.fromisoformat(params["check_in_date"])).days
         original = params["check_in_date"] == OLD_DATES["check_in_date"]
-        if not original:
-            assert not sessions[-1].in_transaction()
         return {
             "name": "Original hotel",
             "property_token": provider["token"],
@@ -93,33 +89,30 @@ def records(engine):
         )
 
 
-def test_save_and_reload_with_provider_total_and_unchanged_identity(scenario):
+def test_save_and_reload_without_provider_calls_or_identity_changes(scenario):
     client, headers, engine, calls, _ = scenario
     response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
     assert response.status_code == 200, response.text
     assert response.json() == {
         **NEW_DATES, "reservation_id": 1, "booking_reference": "LH-00000001", "payment_id": 1,
-        "total_price": 283.50, "payment_amount": 306.18, "changed": True,
+        "total_price": 315, "payment_amount": 340.20, "changed": True,
     }
-    assert calls[-1] == {
-        **NEW_DATES, "q": "Original city", "property_token": PROPERTY, "adults": 3, "children": 1,
-        "currency": "USD", "gl": "us", "hl": "en",
-    }
+    assert len(calls) == 1  # Only the original booking contacts the provider.
     after = records(engine)
-    assert after[:4] == (date(2027, 2, 2), date(2027, 2, 4), 283.50, 306.18)
-    assert after[4]["pending_amount"] == "306.18"
+    assert after[:4] == (date(2027, 2, 2), date(2027, 2, 4), 315, 340.20)
+    assert after[4]["pending_amount"] == "340.20"
     assert after[5:] == (1, 1, 150, "Original Guest", "guest@example.com", "pending")
 
     listing = client.get("/bookings/get-all-bookings", headers=headers(1)).json()
     detail = client.get("/bookings/get-booking-details/1", headers=headers(1)).json()
     assert listing[0]["check_in_date"] == NEW_DATES["check_in_date"]
     assert (detail["check_out_date"], detail["price_per_night"], detail["total_price"]) == (
-        NEW_DATES["check_out_date"], 135, 283.50,
+        NEW_DATES["check_out_date"], 150, 315,
     )
 
     replay = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
     assert replay.json() == {**response.json(), "changed": False}
-    assert len(calls) == 2
+    assert len(calls) == 1
     with Session(engine) as db:
         assert len(db.scalars(select(Reservation)).all()) == 1
         assert len(db.scalars(select(Payment)).all()) == 1
@@ -190,7 +183,7 @@ def test_overlap_uses_create_booking_rules(scenario, owner, other_hotel, status,
         ("balance_applied", "payment_unsupported"), ("refunded", "payment_unsupported"),
     ],
 )
-def test_unsupported_stays_fail_before_provider(scenario, change, code):
+def test_unsupported_stays_do_not_mutate(scenario, change, code):
     client, headers, engine, calls, _ = scenario
     with Session(engine) as db:
         reservation, payment = db.get(Reservation, 1), db.get(Payment, 1)
@@ -216,43 +209,48 @@ def test_unsupported_stays_fail_before_provider(scenario, change, code):
     assert records(engine) == before and len(calls) == 1
 
 
-@pytest.mark.parametrize(("field", "value", "status"), [
-    ("inclusive", None, 502),
-    ("capacity", 3, 409), ("token", "other-property", 409),
+@pytest.mark.parametrize(("field", "value"), [
+    ("inclusive", None), ("capacity", 3), ("token", "other-property"),
 ])
-def test_date_change_requires_verified_availability(scenario, field, value, status):
-    client, headers, engine, _, provider = scenario
+def test_date_change_ignores_provider_availability(scenario, field, value):
+    client, headers, engine, calls, provider = scenario
     provider[field] = value
-    before = records(engine)
     response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
-    assert response.status_code == status, response.text
-    assert records(engine) == before
+    assert response.status_code == 200, response.text
+    assert records(engine)[:2] == (date(2027, 2, 2), date(2027, 2, 4))
+    assert len(calls) == 1
 
 
-@pytest.mark.parametrize("nights", [1, 2, 3])
-def test_higher_total_updates_pending_payment_and_persists(scenario, nights):
-    client, headers, engine, _, provider = scenario
-    provider["inclusive"] = 400
+@pytest.mark.parametrize(("nights", "total", "amount"), [
+    (1, 157.50, 170.10), (2, 315, 340.20), (3, 472.50, 510.30),
+])
+def test_stay_length_reprices_using_saved_nightly_rate(scenario, nights, total, amount):
+    client, headers, engine, calls, _ = scenario
     dates = {"check_in_date": "2027-02-02", "check_out_date": f"2027-02-{2 + nights:02d}"}
     before = records(engine)
     response = client.post(CHANGE, headers=headers(1), json=dates)
     assert response.status_code == 200, response.text
-    assert response.json()["total_price"] == 420
-    assert response.json()["payment_amount"] == 453.60
+    assert response.json()["total_price"] == total
+    assert response.json()["payment_amount"] == amount
     after = records(engine)
-    assert after[:4] == (date(2027, 2, 2), date(2027, 2, 2 + nights), 420, 453.60)
-    assert after[4]["pending_amount"] == "453.60"
+    assert after[:4] == (date(2027, 2, 2), date(2027, 2, 2 + nights), total, amount)
+    assert after[4]["pending_amount"] == f"{amount:.2f}"
+    assert after[4]["nightly_price"] == 150
     assert after[5:] == before[5:]
     payments = client.get("/bookings/get-all-payments", headers=headers(1)).json()
-    assert payments[0]["amount"] == 453.60
+    assert payments[0]["amount"] == amount
     replay = client.post(CHANGE, headers=headers(1), json=dates)
     assert replay.json() == {**response.json(), "changed": False}
     assert records(engine) == after
+    assert len(calls) == 1
 
 
-def test_equal_quote_saves_dates_without_changing_the_pending_amount(scenario):
-    client, headers, engine, _, provider = scenario
-    provider["inclusive"] = 300
+def test_same_length_move_preserves_totals_without_rounding_drift(scenario):
+    client, headers, engine, _, _ = scenario
+    with Session(engine) as db:
+        # A provider stay total need not be exactly nightly display price * nights.
+        db.get(Reservation, 1).total_price = 315.01
+        db.commit()
     before = records(engine)
     result = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
     assert result.status_code == 200, result.text
@@ -278,9 +276,8 @@ def test_legacy_create_defaults_are_not_saved_as_original_guest_details(scenario
     assert change.json()["detail"] == {"code": "booking_context_missing"}
 
 
-def test_provider_timeout_does_not_mutate(scenario, monkeypatch):
-    client, headers, engine, _, _ = scenario
-    before = records(engine)
+def test_provider_timeout_cannot_block_date_changes(scenario, monkeypatch):
+    client, headers, engine, calls, _ = scenario
 
     def fail(_):
         from app.utilities.serpapi_client import SerpApiTimeoutError
@@ -288,22 +285,23 @@ def test_provider_timeout_does_not_mutate(scenario, monkeypatch):
         raise SerpApiTimeoutError("synthetic provider timeout")
 
     monkeypatch.setattr(hotel_service.serpapi_client, "search_google_hotels", fail)
-    assert client.post(CHANGE, headers=headers(1), json=NEW_DATES).status_code == 504
-    assert records(engine) == before
+    response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
+    assert response.status_code == 200, response.text
+    assert records(engine)[:2] == (date(2027, 2, 2), date(2027, 2, 4))
+    assert len(calls) == 1
 
 
-def test_concurrent_payment_state_rechecked_after_quote(scenario, monkeypatch):
+def test_latest_payment_state_is_checked_under_lock(scenario, monkeypatch):
     client, headers, engine, _, _ = scenario
-    provider = hotel_service.serpapi_client.search_google_hotels
+    lock_user = booking_dao.lock_user_for_booking
 
-    def pay_while_quoting(params):
-        quote = provider(params)
-        with Session(engine) as db:
-            db.get(Payment, 1).payment_status = "paid"
-            db.commit()
-        return quote
+    def pay_before_lock(db, user_id):
+        with Session(engine) as other_db:
+            other_db.get(Payment, 1).payment_status = "paid"
+            other_db.commit()
+        return lock_user(db, user_id)
 
-    monkeypatch.setattr(hotel_service.serpapi_client, "search_google_hotels", pay_while_quoting)
+    monkeypatch.setattr(booking_dao, "lock_user_for_booking", pay_before_lock)
     before = records(engine)
     response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
     assert response.status_code == 409
@@ -321,7 +319,45 @@ def test_commit_failure_rolls_back_dates_and_payment(scenario):
 
     event.listen(engine, "before_cursor_execute", fail_payment_write)
     try:
-        assert client.post(CHANGE, headers=headers(1), json=NEW_DATES).status_code == 500
+        dates = {**NEW_DATES, "check_out_date": "2027-02-05"}
+        assert client.post(CHANGE, headers=headers(1), json=dates).status_code == 500
     finally:
         event.remove(engine, "before_cursor_execute", fail_payment_write)
+    assert records(engine) == before
+
+
+def test_date_changes_need_only_saved_pricing_not_provider_context(scenario):
+    client, headers, engine, calls, _ = scenario
+    with Session(engine) as db:
+        db.get(Reservation, 1).booking_context = {"nightly_price": 150, "pending_amount": "340.20"}
+        db.commit()
+    response = client.post(CHANGE, headers=headers(1), json={**NEW_DATES, "check_out_date": "2027-02-05"})
+    assert response.status_code == 200, response.text
+    assert response.json()["payment_amount"] == 510.30
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("value", [None, True, "NaN", "Infinity", -1, 0, 150.001])
+def test_invalid_saved_pricing_is_rejected_without_mutation(scenario, value):
+    client, headers, engine, _, _ = scenario
+    with Session(engine) as db:
+        reservation = db.get(Reservation, 1)
+        reservation.booking_context = {**reservation.booking_context, "nightly_price": value}
+        db.commit()
+    before = records(engine)
+    response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "booking_context_missing"}
+    assert records(engine) == before
+
+
+def test_repriced_total_must_fit_database_precision(scenario):
+    client, headers, engine, _, _ = scenario
+    with Session(engine) as db:
+        reservation = db.get(Reservation, 1)
+        reservation.booking_context = {**reservation.booking_context, "nightly_price": 99999999.99}
+        db.commit()
+    before = records(engine)
+    response = client.post(CHANGE, headers=headers(1), json={**NEW_DATES, "check_out_date": "2027-02-05"})
+    assert response.status_code == 422
     assert records(engine) == before

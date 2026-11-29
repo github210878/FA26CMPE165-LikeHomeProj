@@ -244,6 +244,17 @@ amount, type, and status so a pending payment can be resumed after refresh.
 The reservation's `confirmed` status means a local reservation exists; the
 separate payment status determines whether the LikeHome payment step completed.
 
+### Demo reservation date changes
+
+`POST /bookings/{reservation_id}/change-dates` saves new dates without checking
+hotel availability or calling SerpApi. It uses the booking's saved nightly price
+and applies the LikeHome service fee and sales tax when the number of nights
+changes. Moving a stay without changing its length preserves the existing totals.
+The request still requires valid dates, an owned confirmed reservation, an unpaid
+and unadjusted booking payment, saved pricing, and no overlap with the user's
+other active stays. Reservation dates and the pending payment update atomically.
+This behavior applies to date changes; initial booking creation still revalidates.
+
 The authenticated `GET /bookings/{reservation_id}/cancellation-charge` route
 previews the LikeHome cancellation charge for an owned, confirmed reservation.
 It returns the reservation total, configured fee rate, calculated charge, and
