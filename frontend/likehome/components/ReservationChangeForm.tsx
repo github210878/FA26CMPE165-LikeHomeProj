@@ -24,7 +24,6 @@ const conflictMessages: Record<string, string> = {
   dates_overlap: "These dates overlap with another reservation. Please select different dates.",
   booking_context_missing: "The original booking details are missing. This reservation cannot be changed online.",
   payment_unsupported: "Online date changes are available only for bookings with an unpaid, unadjusted payment.",
-  price_increase: "The new dates cost more than your approved booking amount. Choose different dates.",
   reservation_not_confirmed: "This reservation is no longer eligible for a date change.",
   reservation_changed: "The reservation changed while we checked availability. Reload MyBookings and try again.",
 };
@@ -116,7 +115,7 @@ function DateChangeForm({ reservationId, checkInDate, checkOutDate, onDatesSaved
       className="mt-3 min-w-0 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:p-4">
       <h4 className="font-semibold text-slate-950">Change reservation dates</h4>
       <p id={helpId} className="mt-2 break-words text-sm text-slate-700">
-        Choose new stay dates. We’ll check hotel availability and save if the price stays the same or goes down.
+        Choose new stay dates. We’ll check hotel availability and update your unpaid booking to the new total, which may be higher or lower.
       </p>
       <form noValidate aria-label="Reservation date change" aria-busy={loading}
         aria-describedby={`${helpId}${state.kind === "error" ? ` ${errorId}` : ""}`}
