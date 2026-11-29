@@ -1,9 +1,9 @@
-﻿from decimal import Decimal
+﻿from decimal import Decimal, InvalidOperation
 
 from fastapi import Depends, HTTPException
 from pwdlib import PasswordHash
 from sqlalchemy import exists
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from datetime import datetime
@@ -15,6 +15,7 @@ from app.models.reservation import Reservation
 
 from app.config.constants import Constants
 from app.repositories import user_dao
+from app.repositories.booking_dao import lock_active_user_for_payment
 from app.schemas.user_schema import (
     ChangePasswordRequest,
     DeleteUserRequest,
@@ -27,6 +28,8 @@ from app.utilities.auth import create_access_token, get_current_user_id
 
 PASSWORD_HASHER = PasswordHash.recommended()
 REWARD_POINT_CONVERSION_RATE = Constants.REWARD_POINTS_PER_DOLLAR
+_WALLET_CENT = Decimal("0.01")
+_MAX_WALLET_BALANCE = Decimal("99999999.99")  # user_balances.balance is DECIMAL(10, 2).
 
 
 def _is_duplicate_user_email(error: IntegrityError) -> bool:
@@ -186,45 +189,59 @@ def get_balance(db: Session, user_id: int = Depends(get_current_user_id)):
     }
 
 
-def _reward_redemption_projection(db: Session, user_id: int, amount: int):
-    """Validate a wallet redemption and calculate its projected account state.
-
-    This helper is intentionally read-only. Both preview and execution use it so
-    the rules cannot drift, while persistence remains exclusive to execution.
-    """
+def _validate_reward_redemption_amount(amount: int) -> None:
     if amount <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Amount must be greater than zero",
-        )
+        raise HTTPException(status_code=400, detail="Amount must be greater than zero")
 
-    user = user_dao.get_user_by_id(db=db, user_id=user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
 
-    if user.reward_points < amount:
+def _reward_redemption_projection(
+    reward_points: int, current_balance: float | Decimal | None, amount: int
+):
+    """Calculate a redemption from account values provided by the caller."""
+    if reward_points < amount:
         raise HTTPException(
             status_code=400, detail="Insufficient reward points to redeem"
         )
 
-    current_balance = user_dao.get_user_balance(db=db, user_id=user_id)
     if current_balance is None:
         raise HTTPException(status_code=404, detail="User balance not found")
 
+    # The ORM exposes a float even though the wallet stores decimal cents.
+    try:
+        current_balance = Decimal(str(current_balance))
+    except InvalidOperation:
+        raise HTTPException(status_code=500, detail="Invalid wallet balance") from None
+    if (
+        not current_balance.is_finite()
+        or abs(current_balance) > _MAX_WALLET_BALANCE
+        or current_balance != current_balance.quantize(_WALLET_CENT)
+    ):
+        raise HTTPException(status_code=500, detail="Invalid wallet balance")
+
     converted_amount = Decimal(amount) / Decimal(str(REWARD_POINT_CONVERSION_RATE))
+    new_balance = current_balance + converted_amount
+    if new_balance > _MAX_WALLET_BALANCE:
+        raise HTTPException(status_code=400, detail="Redemption would exceed the wallet balance limit")
+
     return {
-        "user": user,
-        "current_reward_points": user.reward_points,
-        "new_reward_points": user.reward_points - amount,
+        "current_reward_points": reward_points,
+        "new_reward_points": reward_points - amount,
         "current_balance": current_balance,
-        "new_balance": current_balance + converted_amount,
+        "new_balance": new_balance,
         "converted_amount": converted_amount,
     }
 
 
 def preview_reward_transaction(db: Session, user_id: int, amount: int):
     """Preview a wallet reward redemption without performing any database writes."""
-    projection = _reward_redemption_projection(db, user_id, amount)
+    _validate_reward_redemption_amount(amount)
+    user = user_dao.get_user_by_id(db=db, user_id=user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    projection = _reward_redemption_projection(
+        user.reward_points, user_dao.get_user_balance(db=db, user_id=user_id), amount
+    )
     return {
         "status": True,
         "transaction_type": "redeem",
@@ -238,25 +255,43 @@ def preview_reward_transaction(db: Session, user_id: int, amount: int):
 
 
 def redeem_reward_points(db: Session, user_id: int, amount: int):
-    """Redeem reward points for a user."""
-    projection = _reward_redemption_projection(db, user_id, amount)
-
-    _, user_balance = user_dao.update_user_reward_points_and_balance(
-        db=db,
-        user_id=user_id,
-        new_reward_points=projection["new_reward_points"],
-        new_balance=projection["new_balance"],
-    )
-
-    user_dao.create_redeem_history(
-        db=db, user_id=user_id, reward_points_redeemed=amount
-    )
-    return {
-        "status": True,
-        "message": f"Successfully redeemed {amount} reward points",
-        "new_reward_points": projection["new_reward_points"],
-        "new_balance": user_balance.balance,
-    }
+    """Lock the account and commit the wallet conversion and its history together."""
+    try:
+        _validate_reward_redemption_amount(amount)
+        # Locking reads refresh the ORM records even if authentication opened a
+        # REPEATABLE READ snapshot. Booking payments use the same user lock.
+        user = lock_active_user_for_payment(db, user_id)
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="User is inactive or does not exist",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        wallet = user_dao.lock_user_balance(db, user_id)
+        projection = _reward_redemption_projection(
+            user.reward_points, wallet.balance if wallet is not None else None, amount
+        )
+        user.reward_points = projection["new_reward_points"]
+        wallet.balance = projection["new_balance"]
+        user_dao.create_redeem_history(
+            db=db, user_id=user_id, reward_points_redeemed=amount, commit=False
+        )
+        response = {
+            "status": True,
+            "message": f"Successfully redeemed {amount} reward points",
+            "new_reward_points": projection["new_reward_points"],
+            "new_balance": float(projection["new_balance"]),
+        }
+        db.commit()
+        return response
+    except Exception as exc:
+        try:
+            db.rollback()
+        except SQLAlchemyError as rollback_error:
+            exc.add_note(f"Wallet rollback failed with {type(rollback_error).__name__}")
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=500, detail="Failed to update user account") from exc
 
 
 def get_redeem_history(db: Session, user_id: int):

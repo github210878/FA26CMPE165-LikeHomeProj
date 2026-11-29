@@ -1,5 +1,4 @@
-from http.client import HTTPException
-
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.models.payment import Payment
@@ -180,6 +179,7 @@ def lock_user_balance(db: Session, user_id: int):
     return (
         db.query(UserBalance)
         .filter(UserBalance.user_id == user_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
