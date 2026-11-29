@@ -2,6 +2,7 @@
 
 from fastapi import Depends, HTTPException
 from pwdlib import PasswordHash
+from sqlalchemy import exists
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -9,6 +10,7 @@ from datetime import datetime
 from decimal import ROUND_FLOOR
 
 from app.models.payment import Payment
+from app.models.redeem_history import RedeemHistory
 from app.models.reservation import Reservation
 
 from app.config.constants import Constants
@@ -300,28 +302,37 @@ def get_payment_history(db: Session, user_id: int):
 
 
 def get_reward_points_history(db: Session, user_id: int):
-    """Get reward points history for a user"""
-
-    user = user_dao.get_user_by_id(user_id=user_id)
+    """Get reward points history for a user."""
+    user = user_dao.get_user_by_id(db=db, user_id=user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
     reward_points_history = []
-
     payment_history = user_dao.get_payment_history(db=db, user_id=user_id)
+    redeem_history = user_dao.get_redeem_history(db=db, user_id=user_id)
+    # Keep the legacy DAO's payment selection and use only this user's redemptions.
+    redeemed_bookings = {
+        (redeem.payment_id, redeem.reservation_id)
+        for redeem in redeem_history
+        if redeem.redemption_type == "free_stay"
+    }
 
     for payment in payment_history:
-        if payment.payment_status == "paid":
-            reward_points_history.append(
-                {
-                    "reward_points_change": payment.amount
-                    * Decimal(str(REWARD_POINT_CONVERSION_RATE)),
-                    "type": "earned",
-                    "created_at": payment.created_at,
-                }
-            )
-
-    redeem_history = user_dao.get_redeem_history(db=db, user_id=user_id)
+        if payment.payment_status != "paid":
+            continue
+        if (
+            payment.payment_type == "booking"
+            and (payment.payment_id, payment.reservation_id) in redeemed_bookings
+        ):
+            continue
+        reward_points_history.append(
+            {
+                "reward_points_change": Decimal(str(payment.amount))
+                * Decimal(str(REWARD_POINT_CONVERSION_RATE)),
+                "type": "earned",
+                "created_at": payment.created_at,
+            }
+        )
 
     for redeem in redeem_history:
         reward_points_history.append(
@@ -332,13 +343,18 @@ def get_reward_points_history(db: Session, user_id: int):
             }
         )
 
-    # Sort the history by created_at in descending order
-    reward_points_history.sort(key=lambda x: x["created_at"], reverse=True)
+    # Compare ORM datetimes and ISO strings without changing the response values.
+    def history_date(entry):
+        created_at = entry["created_at"]
+        return datetime.fromisoformat(created_at) if isinstance(created_at, str) else created_at
+
+    reward_points_history.sort(key=history_date, reverse=True)
 
     return {
         "status": True,
         "reward_points_history": reward_points_history,
     }
+
 
 def get_my_reward_history(db: Session, user_id: int):
     """Return the authenticated user's earned and redeemed reward history."""
@@ -364,7 +380,13 @@ def get_my_reward_history(db: Session, user_id: int):
             Reservation.user_id == user_id,
             Payment.payment_type == "booking",
             Payment.payment_status == "paid",
-            )
+            ~exists().where(
+                RedeemHistory.payment_id == Payment.payment_id,
+                RedeemHistory.reservation_id == Reservation.reservation_id,
+                RedeemHistory.user_id == Reservation.user_id,
+                RedeemHistory.redemption_type == "free_stay",
+            ),
+        )
         .all()
     )
 
