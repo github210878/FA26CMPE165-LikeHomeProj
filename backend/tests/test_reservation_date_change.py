@@ -46,6 +46,7 @@ def scenario(tmp_path, monkeypatch):
 
     def details(params):
         calls.append(params)
+        nights = (date.fromisoformat(params["check_out_date"]) - date.fromisoformat(params["check_in_date"])).days
         original = params["check_in_date"] == OLD_DATES["check_in_date"]
         if not original:
             assert not sessions[-1].in_transaction()
@@ -54,7 +55,7 @@ def scenario(tmp_path, monkeypatch):
             "property_token": provider["token"],
             "prices": [{
                 "source": "Mock provider", "num_guests": provider["capacity"],
-                "rate_per_night": {"extracted_before_taxes_fees": 120},
+                "rate_per_night": {"extracted_before_taxes_fees": 240 / nights},
                 "total_rate": {
                     "extracted_before_taxes_fees": 240,
                     "extracted_lowest": 300 if original else provider["inclusive"],
@@ -216,18 +217,37 @@ def test_unsupported_stays_fail_before_provider(scenario, change, code):
 
 
 @pytest.mark.parametrize(("field", "value", "status"), [
-    ("inclusive", 310, 409), ("inclusive", None, 502),
+    ("inclusive", None, 502),
     ("capacity", 3, 409), ("token", "other-property", 409),
 ])
-def test_quote_cannot_increase_obligation_or_skip_availability(scenario, field, value, status):
+def test_date_change_requires_verified_availability(scenario, field, value, status):
     client, headers, engine, _, provider = scenario
     provider[field] = value
     before = records(engine)
     response = client.post(CHANGE, headers=headers(1), json=NEW_DATES)
     assert response.status_code == status, response.text
-    if value == 310:
-        assert response.json()["detail"] == {"code": "price_increase"}
     assert records(engine) == before
+
+
+@pytest.mark.parametrize("nights", [1, 2, 3])
+def test_higher_total_updates_pending_payment_and_persists(scenario, nights):
+    client, headers, engine, _, provider = scenario
+    provider["inclusive"] = 400
+    dates = {"check_in_date": "2027-02-02", "check_out_date": f"2027-02-{2 + nights:02d}"}
+    before = records(engine)
+    response = client.post(CHANGE, headers=headers(1), json=dates)
+    assert response.status_code == 200, response.text
+    assert response.json()["total_price"] == 420
+    assert response.json()["payment_amount"] == 453.60
+    after = records(engine)
+    assert after[:4] == (date(2027, 2, 2), date(2027, 2, 2 + nights), 420, 453.60)
+    assert after[4]["pending_amount"] == "453.60"
+    assert after[5:] == before[5:]
+    payments = client.get("/bookings/get-all-payments", headers=headers(1)).json()
+    assert payments[0]["amount"] == 453.60
+    replay = client.post(CHANGE, headers=headers(1), json=dates)
+    assert replay.json() == {**response.json(), "changed": False}
+    assert records(engine) == after
 
 
 def test_equal_quote_saves_dates_without_changing_the_pending_amount(scenario):

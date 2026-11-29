@@ -483,7 +483,7 @@ def _date_change_result(
 def change_booking_dates(
     db: Session, reservation_id: int, dates: ReservationChangeQuoteRequest, user_id: int,
 ) -> ReservationDateChangeResponse:
-    """Save a same-property date change within the existing pending payment approval."""
+    """Save a same-property date change and update the pending payment total."""
     requested_dates = dates.check_in_date, dates.check_out_date
     try:
         reservation, payment = _date_change_records(db, reservation_id, user_id)
@@ -521,8 +521,6 @@ def change_booking_dates(
                 raise
             except Exception:
                 raise HTTPException(status_code=502, detail="Hotel availability could not be verified") from None
-            if Decimal(str(quote.likehome_payment_amount)) > accepted_amount:
-                raise HTTPException(status_code=409, detail={"code": "price_increase"})
 
         # Start a fresh snapshot and serialize with create_booking before reading overlaps.
         db.rollback()
