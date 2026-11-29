@@ -9,6 +9,8 @@ from app.schemas.user_schema import (
     LoginUserResponse,
     RegisterUserRequest,
     RegisterUserResponse,
+    RewardTransactionPreviewRequest,
+    RewardTransactionPreviewResponse,
 )
 from app.services import user_service
 from app.utilities.auth import get_current_user_id
@@ -77,6 +79,19 @@ def get_balance(
     db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)
 ):
     return user_service.get_balance(db, user_id)
+
+
+@router.post(
+    "/rewards/transactions/preview",
+    response_model=RewardTransactionPreviewResponse,
+)
+def preview_reward_transaction(
+    preview: RewardTransactionPreviewRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+):
+    """Preview a reward-point redemption without changing account state."""
+    return user_service.preview_reward_transaction(db, user_id, preview.amount)
 
 
 @router.get("/redeem-reward-points/{amount}")
