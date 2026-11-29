@@ -208,6 +208,7 @@ export default function CheckoutExperience({ selection }: { selection: CheckoutS
   }
   if (!quote) return null;
   const priceBreakdown = checkoutPriceBreakdown(quote);
+  const requiredRewardPoints = Math.round(quote.likehome_payment_amount * 100);
 
   return <div className="mt-8 space-y-6">
     <div className="grid gap-4 rounded-lg border border-slate-200 bg-white p-5 sm:grid-cols-2 sm:p-6">
@@ -233,19 +234,30 @@ export default function CheckoutExperience({ selection }: { selection: CheckoutS
       <h2 id="reward-redemption-heading" className="text-lg font-semibold text-slate-950">Reward points</h2>
       {rewardBalance.kind === "loading" && <p role="status" className="mt-2 text-sm text-slate-600">Loading your reward point balance…</p>}
       {rewardBalance.kind === "error" && <p role="status" className="mt-2 text-sm text-slate-600">Your reward point balance is unavailable. You can continue booking without requesting redemption.</p>}
+      <p className="mt-3 rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+        Redeeming this stay requires <span className="font-semibold tabular-nums">{pointsFormat.format(requiredRewardPoints)} points</span> to cover the full payment of {dollars.format(quote.likehome_payment_amount)}.
+      </p>
       {rewardBalance.kind === "ready" && <>
         <p className="mt-2 text-sm text-slate-700">Available balance: <span className="font-semibold tabular-nums">{pointsFormat.format(rewardBalance.points)} points</span></p>
         <label className="mt-3 flex items-start gap-3 text-sm leading-6 text-slate-700">
           <input
             type="checkbox"
             checked={redemptionRequested}
-            disabled={rewardBalance.points === 0 || phase !== "ready"}
+            disabled={rewardBalance.points < requiredRewardPoints || phase !== "ready"}
             onChange={(event) => setRedemptionRequested(event.target.checked)}
             className="mt-1 size-4 accent-teal-700"
           />
           <span>Request reward redemption for this stay</span>
         </label>
-        {rewardBalance.points === 0 && <p className="mt-2 text-sm text-slate-600">There are no points available to request.</p>}
+        {rewardBalance.points >= requiredRewardPoints ? (
+          <p className="mt-2 text-sm text-slate-700">
+            Preview: {pointsFormat.format(rewardBalance.points - requiredRewardPoints)} points will remain after redemption.
+          </p>
+        ) : (
+          <p role="status" className="mt-2 text-sm text-amber-800">
+            You need {pointsFormat.format(requiredRewardPoints)} points but have {pointsFormat.format(rewardBalance.points)}. You need {pointsFormat.format(requiredRewardPoints - rewardBalance.points)} more points to redeem this stay.
+          </p>
+        )}
       </>}
       <p className="mt-2 text-sm text-slate-600">This requested stay redemption is applied when you confirm payment. The payment must be fully covered by your available reward points.</p>
     </section>
