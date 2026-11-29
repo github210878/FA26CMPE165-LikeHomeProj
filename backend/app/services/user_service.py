@@ -184,16 +184,19 @@ def get_balance(db: Session, user_id: int = Depends(get_current_user_id)):
     }
 
 
-def redeem_reward_points(db: Session, user_id: int, amount: int):
-    """Redeem reward points for a user"""
+def _reward_redemption_projection(db: Session, user_id: int, amount: int):
+    """Validate a wallet redemption and calculate its projected account state.
 
+    This helper is intentionally read-only. Both preview and execution use it so
+    the rules cannot drift, while persistence remains exclusive to execution.
+    """
     if amount <= 0:
         raise HTTPException(
             status_code=400,
             detail="Amount must be greater than zero",
         )
 
-    user = user_dao.get_user_by_id(user_id=user_id)
+    user = user_dao.get_user_by_id(db=db, user_id=user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -202,17 +205,45 @@ def redeem_reward_points(db: Session, user_id: int, amount: int):
             status_code=400, detail="Insufficient reward points to redeem"
         )
 
+    current_balance = user_dao.get_user_balance(db=db, user_id=user_id)
+    if current_balance is None:
+        raise HTTPException(status_code=404, detail="User balance not found")
+
     converted_amount = Decimal(amount) / Decimal(str(REWARD_POINT_CONVERSION_RATE))
+    return {
+        "user": user,
+        "current_reward_points": user.reward_points,
+        "new_reward_points": user.reward_points - amount,
+        "current_balance": current_balance,
+        "new_balance": current_balance + converted_amount,
+        "converted_amount": converted_amount,
+    }
 
-    # Deduct the reward points and update the balance
-    new_reward_points = user.reward_points - amount
-    new_balance = user_dao.get_user_balance(db=db, user_id=user_id) + converted_amount
 
-    user, user_balance = user_dao.update_user_reward_points_and_balance(
+def preview_reward_transaction(db: Session, user_id: int, amount: int):
+    """Preview a wallet reward redemption without performing any database writes."""
+    projection = _reward_redemption_projection(db, user_id, amount)
+    return {
+        "status": True,
+        "transaction_type": "redeem",
+        "points": amount,
+        "current_reward_points": projection["current_reward_points"],
+        "projected_reward_points": projection["new_reward_points"],
+        "current_balance": projection["current_balance"],
+        "projected_balance": projection["new_balance"],
+        "converted_amount": projection["converted_amount"],
+    }
+
+
+def redeem_reward_points(db: Session, user_id: int, amount: int):
+    """Redeem reward points for a user."""
+    projection = _reward_redemption_projection(db, user_id, amount)
+
+    _, user_balance = user_dao.update_user_reward_points_and_balance(
         db=db,
         user_id=user_id,
-        new_reward_points=new_reward_points,
-        new_balance=new_balance,
+        new_reward_points=projection["new_reward_points"],
+        new_balance=projection["new_balance"],
     )
 
     user_dao.create_redeem_history(
@@ -221,7 +252,7 @@ def redeem_reward_points(db: Session, user_id: int, amount: int):
     return {
         "status": True,
         "message": f"Successfully redeemed {amount} reward points",
-        "new_reward_points": new_reward_points,
+        "new_reward_points": projection["new_reward_points"],
         "new_balance": user_balance.balance,
     }
 

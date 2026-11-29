@@ -54,3 +54,24 @@ class RewardHistoryResponse(BaseModel):
     status: bool = True
     reward_points: int
     history: list[RewardHistoryItem]
+
+
+class RewardTransactionPreviewRequest(BaseModel):
+    """Request to preview a wallet reward-point redemption."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    amount: int = Field(gt=0)
+
+
+class RewardTransactionPreviewResponse(BaseModel):
+    """Projected account state for a reward redemption; no writes are made."""
+
+    status: bool = True
+    transaction_type: str = "redeem"
+    points: int
+    current_reward_points: int
+    projected_reward_points: int
+    current_balance: float
+    projected_balance: float
+    converted_amount: float
