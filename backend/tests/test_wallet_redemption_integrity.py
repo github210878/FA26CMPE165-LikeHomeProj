@@ -1,6 +1,7 @@
 """Exercise wallet monetary projection and persistence through the real API."""
 
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -19,7 +20,14 @@ from test_reward_history_funding import (
 )
 
 PREVIEW = "/users/rewards/transactions/preview"
-REDEEM = "/users/redeem-reward-points/"
+REDEEM = "/users/redeem-reward-points"
+
+
+def redeem(client, amount, auth_headers, request_id=None, *, suffix=""):
+    return client.post(
+        REDEEM + suffix, json={"amount": amount, "request_id": str(request_id or uuid4())},
+        headers=auth_headers,
+    )
 
 
 def set_wallet(engine, points, balance):
@@ -58,12 +66,14 @@ def test_preview_and_execution_preserve_cents(reward_client, starting_balance, p
     assert client.post(PREVIEW, json={"amount": amount}, headers=headers()).json() == projection
     assert financial_state(engine) == before
 
-    executed = client.get(f"{REDEEM}{amount}", headers=headers())
+    executed = redeem(client, amount, headers())
     assert executed.status_code == 200, executed.text
     assert executed.json()["new_reward_points"] == points - amount
     assert type(executed.json()["new_balance"]) is float
     assert Decimal(str(executed.json()["new_balance"])) == Decimal(expected)
     after = financial_state(engine)
+    assert len(after["wallet_redemption_requests"]) == 1
+    assert executed.json()["redemption_id"] == after["redeem_histories"][0][0]
     assert Decimal(str(dict(after["user_balances"])[1])) == Decimal(expected)
     assert [row[1:6] for row in after["redeem_histories"]] == [(1, amount, "wallet", None, None)]
 
@@ -80,7 +90,7 @@ def test_invalid_or_overflowing_wallet_is_unchanged(reward_client, balance, code
     before = financial_state(engine)
     for response in (
         client.post(PREVIEW, json={"amount": 1}, headers=headers()),
-        client.get(f"{REDEEM}1", headers=headers()),
+        redeem(client, 1, headers()),
     ):
         assert response.status_code == code
         assert response.json() == {"detail": detail}
@@ -93,10 +103,11 @@ def test_wallet_validates_preview_payload_and_execution_amount_distinctly(reward
     before = financial_state(engine)
     for payload in ({"amount": 0}, {"amount": -1}, {"amount": 1.5}, {"amount": "invalid"}, {}, {"amount": 1, "user_id": 2}):
         assert client.post(PREVIEW, json=payload, headers=headers()).status_code == 422
-    for amount in (0, -1, 1001):
-        assert client.get(f"{REDEEM}{amount}", headers=headers()).status_code == 400
+    for amount in (0, -1):
+        assert redeem(client, amount, headers()).status_code == 422
+    assert redeem(client, 1001, headers()).status_code == 400
     assert client.post(PREVIEW, json={"amount": 1001}, headers=headers()).status_code == 400
-    assert client.get(f"{REDEEM}invalid", headers=headers()).status_code == 422
+    assert redeem(client, "invalid", headers()).status_code == 422
     assert financial_state(engine) == before
 
 
@@ -109,7 +120,7 @@ def test_wallet_requires_current_authentication(reward_client, auth_headers):
         auth_headers = headers(2)
     before = financial_state(engine)
     assert client.post(PREVIEW, json={"amount": 1}, headers=auth_headers).status_code == 401
-    assert client.get(f"{REDEEM}1", headers=auth_headers).status_code == 401
+    assert redeem(client, 1, auth_headers).status_code == 401
     assert financial_state(engine) == before
 
 
@@ -121,7 +132,7 @@ def test_repeated_small_wallet_credits_only_affect_the_authenticated_user(reward
         db.commit()
 
     for amount in range(1, 4):
-        response = client.get(f"{REDEEM}1?user_id=1", headers=headers(2, version=1))
+        response = redeem(client, 1, headers(2, version=1), suffix="?user_id=1")
         assert response.status_code == 200
         assert Decimal(str(response.json()["new_balance"])) == Decimal(amount) / 100
     after = financial_state(engine)
@@ -134,9 +145,9 @@ def test_wallet_preview_does_not_reserve_points(reward_client):
     client, engine = reward_client
     set_wallet(engine, 1000, 50)
     assert client.post(PREVIEW, json={"amount": 600}, headers=headers()).status_code == 200
-    assert client.get(f"{REDEEM}500", headers=headers()).status_code == 200
+    assert redeem(client, 500, headers()).status_code == 200
     before = financial_state(engine)
-    rejected = client.get(f"{REDEEM}600", headers=headers())
+    rejected = redeem(client, 600, headers())
     assert rejected.status_code == 400
     assert financial_state(engine) == before
 
@@ -148,7 +159,7 @@ def test_wallet_credit_and_booking_payment_keep_distinct_reward_history(reward_c
         add_payment(db, 1, 80.99, status="pending")
         add_payment(db, 2, 6, status="pending")
         db.commit()
-    assert client.get(f"{REDEEM}123", headers=headers()).status_code == 200
+    assert redeem(client, 123, headers()).status_code == 200
     adjusted = client.post("/bookings/apply-balance/1/5", headers=headers())
     assert adjusted.status_code == 200
     assert adjusted.json()["amount"] == 75.99
@@ -185,7 +196,7 @@ def test_failed_write_rolls_back_the_entire_redemption(reward_client, statement_
 
     event.listen(engine, "before_cursor_execute", fail_write)
     try:
-        response = client.get(f"{REDEEM}500", headers=headers())
+        response = redeem(client, 500, headers())
     finally:
         event.remove(engine, "before_cursor_execute", fail_write)
 
@@ -213,7 +224,7 @@ def test_deleted_user_cannot_preview_or_redeem(reward_client):
         db.commit()
     before = financial_state(engine)
     assert client.post(PREVIEW, json={"amount": 500}, headers=headers()).status_code == 401
-    response = client.get(f"{REDEEM}500", headers=headers())
+    response = redeem(client, 500, headers())
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
     assert financial_state(engine) == before

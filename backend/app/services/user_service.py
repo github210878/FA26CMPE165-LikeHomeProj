@@ -8,10 +8,12 @@ from sqlalchemy.orm import Session
 
 from datetime import datetime
 from decimal import ROUND_FLOOR
+from uuid import UUID
 
 from app.models.payment import Payment
 from app.models.redeem_history import RedeemHistory
 from app.models.reservation import Reservation
+from app.models.wallet_redemption_request import WalletRedemptionRequest
 
 from app.config.constants import Constants
 from app.repositories import user_dao
@@ -254,34 +256,115 @@ def preview_reward_transaction(db: Session, user_id: int, amount: int):
     }
 
 
-def redeem_reward_points(db: Session, user_id: int, amount: int):
-    """Lock the account and commit the wallet conversion and its history together."""
+def _wallet_redemption_response(request: WalletRedemptionRequest) -> dict:
+    return {
+        "status": True,
+        "message": f"Successfully redeemed {request.amount} reward points",
+        "new_reward_points": request.result_reward_points,
+        "new_balance": float(request.result_wallet_balance),
+        "request_id": request.request_id,
+        "redemption_id": request.redemption_id,
+    }
+
+
+def _replay_wallet_redemption(db: Session, user_id: int, request_id: str, amount: int):
+    result = user_dao.get_wallet_redemption_request(db, user_id, request_id)
+    if result is None:
+        return None
+
+    request, history = result
+    if (
+        history is None
+        or history.user_id != user_id
+        or history.redemption_type != "wallet"
+        or history.reward_points_redeemed != request.amount
+        or history.payment_id is not None
+        or history.reservation_id is not None
+    ):
+        raise RuntimeError("Invalid wallet redemption history association")
+    if request.amount != amount:
+        raise HTTPException(status_code=409, detail={
+            "code": "idempotency_conflict",
+            "message": "This request_id has already been used with a different redemption amount.",
+        })
+    return _wallet_redemption_response(request)
+
+
+def _lock_wallet_reward_owner(db: Session, user_id: int):
+    user = lock_active_user_for_payment(db, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="User is inactive or does not exist",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
+
+
+def _is_duplicate_wallet_request_identity(error: IntegrityError) -> bool:
+    original = error.orig
+    if getattr(original, "sqlite_errorname", None) == "SQLITE_CONSTRAINT_PRIMARYKEY":
+        return str(original) == (
+            "UNIQUE constraint failed: wallet_redemption_requests.user_id, "
+            "wallet_redemption_requests.request_id"
+        )
+    if len(original.args) == 2 and original.args[0] == 1062:
+        _, separator, key = str(original.args[1]).rpartition(" for key ")
+        return bool(separator) and key.strip("'`") in {"PRIMARY", "wallet_redemption_requests.PRIMARY"}
+    return False
+
+
+def redeem_reward_points(db: Session, user_id: int, amount: int, request_id: UUID):
+    """Commit one wallet redemption and its immutable result under the owner lock."""
+    identity = str(request_id)
     try:
         _validate_reward_redemption_amount(amount)
-        # Locking reads refresh the ORM records even if authentication opened a
-        # REPEATABLE READ snapshot. Booking payments use the same user lock.
-        user = lock_active_user_for_payment(db, user_id)
-        if user is None:
-            raise HTTPException(
-                status_code=401,
-                detail="User is inactive or does not exist",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        # Authentication's ordinary read may have opened a REPEATABLE READ
+        # snapshot. It made no writes. Reset it so the first consistent read
+        # follows the current owner lock and sees any preceding redemption.
+        # No gap lock on an absent identity is needed across different users.
+        db.rollback()
+        user = _lock_wallet_reward_owner(db, user_id)
+        response = _replay_wallet_redemption(db, user_id, identity, amount)
+        if response is not None:
+            db.rollback()
+            return response
+
         wallet = user_dao.lock_user_balance(db, user_id)
         projection = _reward_redemption_projection(
             user.reward_points, wallet.balance if wallet is not None else None, amount
         )
         user.reward_points = projection["new_reward_points"]
         wallet.balance = projection["new_balance"]
-        user_dao.create_redeem_history(
-            db=db, user_id=user_id, reward_points_redeemed=amount, commit=False
+        history = user_dao.create_redeem_history(
+            db=db, user_id=user_id, reward_points_redeemed=amount,
+            redemption_type="wallet", commit=False,
         )
-        response = {
-            "status": True,
-            "message": f"Successfully redeemed {amount} reward points",
-            "new_reward_points": projection["new_reward_points"],
-            "new_balance": float(projection["new_balance"]),
-        }
+        request = WalletRedemptionRequest(
+            user_id=user_id,
+            request_id=identity,
+            amount=amount,
+            redemption_id=history.redeem_id,
+            result_reward_points=projection["new_reward_points"],
+            result_wallet_balance=projection["new_balance"],
+        )
+        db.add(request)
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            # All earlier writes already flushed. Only this INSERT can fail
+            # here, and only its composite primary key can indicate a replay.
+            if not _is_duplicate_wallet_request_identity(exc):
+                raise
+            db.rollback()
+            _lock_wallet_reward_owner(db, user_id)
+            response = _replay_wallet_redemption(db, user_id, identity, amount)
+            if response is None:
+                raise
+            db.rollback()
+            return response
+
+        response = _wallet_redemption_response(request)
         db.commit()
         return response
     except Exception as exc:

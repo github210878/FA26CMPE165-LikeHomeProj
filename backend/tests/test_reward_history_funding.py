@@ -16,6 +16,7 @@ from app.models.reservation import Reservation
 from app.models.room_type import RoomType
 from app.models.user import User
 from app.models.user_balance import UserBalance
+from app.models.wallet_redemption_request import WalletRedemptionRequest
 from app.schemas.user_schema import RewardHistoryResponse
 from app.utilities import auth
 
@@ -96,7 +97,7 @@ def financial_state(engine):
             model.__tablename__: [tuple(row) for row in db.execute(
                 select(model.__table__).order_by(*model.__table__.primary_key)
             )]
-            for model in (User, UserBalance, Payment, Reservation, RedeemHistory)
+            for model in (User, UserBalance, Payment, Reservation, RedeemHistory, WalletRedemptionRequest)
         }
 
 

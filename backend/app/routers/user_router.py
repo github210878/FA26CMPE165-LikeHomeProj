@@ -1,5 +1,9 @@
-﻿from fastapi import APIRouter, Depends
+﻿from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config.database import get_db
 from app.schemas.user_schema import (
@@ -11,6 +15,8 @@ from app.schemas.user_schema import (
     RegisterUserResponse,
     RewardTransactionPreviewRequest,
     RewardTransactionPreviewResponse,
+    WalletRedemptionRequestBody,
+    WalletRedemptionResponse,
 )
 from app.services import user_service
 from app.utilities.auth import get_current_user_id
@@ -94,13 +100,58 @@ def preview_reward_transaction(
     return user_service.preview_reward_transaction(db, user_id, preview.amount)
 
 
-@router.get("/redeem-reward-points/{amount}")
+class WalletExecutionRoute(APIRoute):
+    """Apply no-store to execution responses, including dependency and schema errors."""
+
+    def get_route_handler(self):
+        route = super().get_route_handler()
+
+        async def handle(request: Request):
+            try:
+                response = await route(request)
+            except RequestValidationError as exc:
+                # Some invalid JSON inputs (for example NaN) cannot be
+                # serialized back into a JSON validation response.
+                errors = [
+                    {key: error[key] for key in ("type", "loc", "msg")}
+                    for error in exc.errors()
+                ]
+                response = JSONResponse(status_code=422, content={"detail": errors})
+            except StarletteHTTPException as exc:
+                exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500, detail="Failed to update user account",
+                    headers={"Cache-Control": "no-store"},
+                ) from exc
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return handle
+
+
+wallet_execution = APIRouter(route_class=WalletExecutionRoute)
+
+
+@wallet_execution.post("/redeem-reward-points", response_model=WalletRedemptionResponse)
 def redeem_reward_points(
-    amount: int,
+    redemption: WalletRedemptionRequestBody,
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
 ):
-    return user_service.redeem_reward_points(db, user_id, amount)
+    return user_service.redeem_reward_points(db, user_id, redemption.amount, redemption.request_id)
+
+
+@wallet_execution.get("/redeem-reward-points/{amount}", status_code=410)
+def retired_wallet_redemption(amount: str, user_id: int = Depends(get_current_user_id)):
+    raise HTTPException(status_code=410, detail={
+        "code": "legacy_redemption_endpoint_retired",
+        "message": "Use POST /users/redeem-reward-points with a request_id.",
+    })
+
+
+router.include_router(wallet_execution)
 
 
 @router.get("/get-payment-history")
