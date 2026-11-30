@@ -1,6 +1,6 @@
 # app/schemas/user.py
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, UUID4
 
 
 class RegisterUserRequest(BaseModel):
@@ -75,3 +75,19 @@ class RewardTransactionPreviewResponse(BaseModel):
     current_balance: float
     projected_balance: float
     converted_amount: float
+
+
+class WalletRedemptionRequestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount: int = Field(strict=True, gt=0, le=2_147_483_647)  # Signed MySQL INT.
+    request_id: UUID4
+
+
+class WalletRedemptionResponse(BaseModel):
+    status: bool
+    message: str
+    new_reward_points: int
+    new_balance: float
+    request_id: UUID4
+    redemption_id: int

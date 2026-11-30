@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Integer, String
+from sqlalchemy import Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config.database import Base
@@ -8,6 +8,7 @@ from app.config.database import Base
 
 class RedeemHistory(Base):
     __tablename__ = "redeem_histories"
+    __table_args__ = (UniqueConstraint("user_id", "redeem_id", name="uq_redeem_history_owner"),)
 
     redeem_id: Mapped[int] = mapped_column(
         Integer, primary_key=True, autoincrement=True

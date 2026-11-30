@@ -1,5 +1,5 @@
-from http.client import HTTPException
-
+from fastapi import HTTPException
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from app.models.payment import Payment
@@ -7,6 +7,7 @@ from app.models.redeem_history import RedeemHistory
 from app.models.reservation import Reservation
 from app.models.user import User
 from app.models.user_balance import UserBalance
+from app.models.wallet_redemption_request import WalletRedemptionRequest
 
 
 def get_user_by_email(db: Session, email: str):
@@ -180,6 +181,7 @@ def lock_user_balance(db: Session, user_id: int):
     return (
         db.query(UserBalance)
         .filter(UserBalance.user_id == user_id)
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -244,6 +246,21 @@ def create_redeem_history(
         db.flush()
 
     return redeem_history
+
+
+def get_wallet_redemption_request(db: Session, user_id: int, request_id: str):
+    """Read a request and its history owner in the wallet execution transaction."""
+    request = WalletRedemptionRequest
+    statement = (
+        select(request, RedeemHistory)
+        .outerjoin(
+            RedeemHistory,
+            and_(RedeemHistory.redeem_id == request.redemption_id,
+                 RedeemHistory.user_id == request.user_id),
+        )
+        .where(request.user_id == user_id, request.request_id == request_id)
+    )
+    return db.execute(statement).one_or_none()
 
 
 def get_redeem_history(db: Session, user_id: int):

@@ -1,6 +1,7 @@
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from app.services import user_service
@@ -88,131 +89,71 @@ def test_get_balance(monkeypatch, db, user):
 
 
 def test_redeem_reward_points(monkeypatch, db, user, user_balance):
-    user_dao = user_service.user_dao
+    lock_user = Mock(return_value=user)
+    lock_wallet = Mock(return_value=user_balance)
+    identity = uuid4()
+    history = Mock()
 
-    monkeypatch.setattr(
-        user_dao,
-        "get_user_by_id",
-        Mock(return_value=user),
-    )
+    monkeypatch.setattr(user_service, "lock_active_user_for_payment", lock_user)
+    monkeypatch.setattr(user_service.user_dao, "lock_user_balance", lock_wallet)
+    monkeypatch.setattr(user_service.user_dao, "create_redeem_history", history)
 
-    monkeypatch.setattr(
-        user_dao,
-        "get_user_balance",
-        Mock(return_value=Decimal("50.00")),
-    )
+    monkeypatch.setattr(user_service.user_dao, "get_wallet_redemption_request", Mock(return_value=None))
 
-    updated_user = SimpleNamespace(
-        user_id=1,
-        reward_points=800,
-    )
+    def verify_before_commit(**_):
+        assert user.reward_points == 800
+        assert user_balance.balance == Decimal("52.00")
+        db.commit.assert_not_called()
+        return SimpleNamespace(redeem_id=10)
 
-    updated_balance = SimpleNamespace(
-        user_id=1,
-        balance=Decimal("52.00"),
-    )
-
-    update_account_mock = Mock(return_value=(updated_user, updated_balance))
-
-    create_history_mock = Mock(
-        return_value=SimpleNamespace(
-            user_id=1,
-            reward_points_redeemed=200,
-        )
-    )
-
-    monkeypatch.setattr(
-        user_dao,
-        "update_user_reward_points_and_balance",
-        update_account_mock,
-    )
-
-    monkeypatch.setattr(
-        user_dao,
-        "create_redeem_history",
-        create_history_mock,
-    )
-
-    result = user_service.redeem_reward_points(
-        db=db,
-        user_id=1,
-        amount=200,
-    )
+    history.side_effect = verify_before_commit
+    result = user_service.redeem_reward_points(db=db, user_id=1, amount=200, request_id=identity)
 
     assert result["status"] is True
     assert result["new_reward_points"] == 800
-
-    # 你的 service 当前返回的是 user_balance 对象.
-    # 修正 service 后, 应该测试这个:
-    assert result["new_balance"] == Decimal("52.00")
-
-    update_account_mock.assert_called_once_with(
-        db=db,
-        user_id=1,
-        new_reward_points=800,
-        new_balance=Decimal("52.00"),
+    assert result["new_balance"] == 52.0
+    assert result["request_id"] == str(identity)
+    assert result["redemption_id"] == 10
+    lock_user.assert_called_once_with(db, 1)
+    lock_wallet.assert_called_once_with(db, 1)
+    history.assert_called_once_with(
+        db=db, user_id=1, reward_points_redeemed=200, redemption_type="wallet", commit=False,
     )
-
-    create_history_mock.assert_called_once_with(
-        db=db,
-        user_id=1,
-        reward_points_redeemed=200,
-    )
+    db.commit.assert_called_once_with()
+    db.rollback.assert_called_once_with()  # Reset the authentication snapshot.
 
 
-def test_redeem_reward_points_insufficient_points(
-    monkeypatch,
-    db,
-    user,
-):
+def test_redeem_reward_points_insufficient_points(monkeypatch, db, user, user_balance):
     user.reward_points = 100
+    history = Mock()
+    monkeypatch.setattr(user_service, "lock_active_user_for_payment", Mock(return_value=user))
+    monkeypatch.setattr(user_service.user_dao, "lock_user_balance", Mock(return_value=user_balance))
+    monkeypatch.setattr(user_service.user_dao, "create_redeem_history", history)
 
-    monkeypatch.setattr(
-        user_service.user_dao,
-        "get_user_by_id",
-        Mock(return_value=user),
-    )
-
-    update_mock = Mock()
-
-    monkeypatch.setattr(
-        user_service.user_dao,
-        "update_user_reward_points_and_balance",
-        update_mock,
-    )
+    monkeypatch.setattr(user_service.user_dao, "get_wallet_redemption_request", Mock(return_value=None))
 
     with pytest.raises(HTTPException) as exc_info:
-        user_service.redeem_reward_points(
-            db=db,
-            user_id=1,
-            amount=200,
-        )
+        user_service.redeem_reward_points(db=db, user_id=1, amount=200, request_id=uuid4())
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "Insufficient reward points to redeem"
+    assert user.reward_points == 100
+    assert user_balance.balance == Decimal("50.00")
+    history.assert_not_called()
+    db.commit.assert_not_called()
+    assert db.rollback.call_count == 2  # Snapshot reset followed by rollback on rejection.
 
-    update_mock.assert_not_called()
 
-
-def test_redeem_reward_points_rejects_zero_amount(
-    monkeypatch,
-    db,
-    user,
-):
-    monkeypatch.setattr(
-        user_service.user_dao,
-        "get_user_by_id",
-        Mock(return_value=user),
-    )
+def test_redeem_reward_points_rejects_zero_amount(monkeypatch, db):
+    lock = Mock()
+    monkeypatch.setattr(user_service, "lock_active_user_for_payment", lock)
 
     with pytest.raises(HTTPException) as exc_info:
-        user_service.redeem_reward_points(
-            db=db,
-            user_id=1,
-            amount=0,
-        )
+        user_service.redeem_reward_points(db=db, user_id=1, amount=0, request_id=uuid4())
 
     assert exc_info.value.status_code == 400
+    lock.assert_not_called()
+    db.commit.assert_not_called()
 
 
 def test_get_redeem_history(monkeypatch, db, user):
